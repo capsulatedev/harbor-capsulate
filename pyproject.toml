@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "harbor-capsulate"
+dynamic = ["version"]
+description = "Capsulate environments for Harbor: each trial runs in its own cloud virtual machine with Docker inside"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Capsulate", email = "hello@capsulate.dev" }]
+requires-python = ">=3.12"
+keywords = ["harbor", "terminal-bench", "agents", "evals", "sandbox", "capsulate", "virtual-machine"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Typing :: Typed",
+]
+dependencies = ["harbor>=0.30,<0.31", "capsulate>=0.1.1,<0.2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23", "mypy>=1.10", "types-PyYAML", "ruff>=0.6", "build>=1.2"]
+
+[project.urls]
+Homepage = "https://capsulate.dev"
+Repository = "https://github.com/capsulatedev/harbor-capsulate"
+Changelog = "https://github.com/capsulatedev/harbor-capsulate/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "harbor_capsulate/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["harbor_capsulate"]
+
+[tool.hatch.build.targets.sdist]
+include = ["harbor_capsulate", "tests", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["live: runs against Capsulate itself (needs CAPSULATE_LIVE=1 and CAPSULATE_API_KEY)"]
+
+[tool.mypy]
+strict = true
+files = ["harbor_capsulate"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"harbor_capsulate/_shell.py" = ["UP031"]
+
+[[tool.mypy.overrides]]
+# Harbor ships no py.typed marker; its source is annotated, so mypy reads it.
+module = ["harbor", "harbor.*"]
+follow_untyped_imports = true

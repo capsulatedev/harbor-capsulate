@@ -1,0 +1,157 @@
+# Release "harbor-capsulate" on PyPI through PyPI trusted publishing (GitHub OIDC, no token).
+#
+# A tag vX.Y.Z (or vX.Y.ZrcN) on a commit of main starts it, and nothing else does: no pull request, no manual run, no
+# cache, no secret.
+#   verify   tests the tagged commit offline (a local stand-in for Capsulate), builds it, and records the SHA-256 of
+#            the wheel and the sdist.
+#   publish  runs in the environment "pypi", which holds it until a maintainer approves the run. Only this job can ask
+#            GitHub for an OIDC token, and PyPI trusts the project "harbor-capsulate" to exactly this repository,
+#            this file name and this environment. It rebuilds, refuses files that differ from the tested ones, uploads
+#            them with attestations (skipping files PyPI already has, so a re-run is safe), then checks PyPI serves
+#            those exact files.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+rc[0-9]+'
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # One build front end and backend in both jobs, so the publish job reproduces the tested files. Pinned by hash with
+  # every package they import: the publish job can ask for the OIDC token PyPI trusts, and hatchling and its
+  # dependencies run in it, so none of them may float to whatever PyPI serves on release day. Wheels only (py3-none-any,
+  # Python 3.11 or later: no tomli). To move a pin: pip download --only-binary :all: the new set, and check each sha256
+  # against https://pypi.org/pypi/<name>/<version>/json.
+  BUILD_REQUIREMENTS: |
+    build==1.6.1 --hash=sha256:ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7
+    hatchling==1.33.0 --hash=sha256:415290b84f464d2884303fca8974d38e7b85579069fab02a15db0828fbb1446d
+    packaging==26.4 --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+    pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
+    pluggy==1.7.0 --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec
+    pyproject_hooks==1.3.3 --hash=sha256:5fc53fdac9f7bd63fbcdc868fb5f90b4784d78a53a3d3388cd738b807441a20b
+    tomlkit==0.15.3 --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1
+    trove-classifiers==2026.9.21.13 --hash=sha256:8b1ff4f9c191b1040b71c37f1e445ab99732911e3cd91de52838453a854d7a17
+  PKG_DIR: .
+
+jobs:
+  verify:
+    name: Verify the tagged commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      digests: ${{ steps.build.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "::error::$GITHUB_REF_NAME is not a commit of main"
+            exit 1
+          fi
+      - name: The package version equals the tag
+        id: version
+        run: |
+          python3 - <<'EOF'
+          import os, re, sys
+          tag = os.environ["GITHUB_REF_NAME"]
+          text = open(os.path.join(os.environ["PKG_DIR"], "harbor_capsulate/_version.py"), encoding="utf-8").read()
+          m = re.search(r'^__version__ = "([^"]+)"$', text, re.M)
+          if not m or not re.fullmatch(r"\d+\.\d+\.\d+(rc\d+)?", m.group(1)):
+              sys.exit("::error::no release version in harbor_capsulate/_version.py")
+          if tag != "v" + m.group(1):
+              sys.exit(f"::error::tag {tag} is not v{m.group(1)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={m.group(1)}\n")
+          EOF
+      - name: Install (pinned build tools; the package with its test extra)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          printf '%s' "$BUILD_REQUIREMENTS" > "$RUNNER_TEMP/build-requirements.txt"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes --only-binary :all: -r "$RUNNER_TEMP/build-requirements.txt"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -e "${PKG_DIR}[test]"
+      - name: Test (offline; a local stand-in for Capsulate, the runner's Docker standing in for the capsule's)
+        run: |
+          # The trial test binds Harbor's log folders at /logs, as in a real capsule.
+          sudo mkdir -m 1777 -p /logs
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q "$PKG_DIR/tests"
+      - name: Build, and record the SHA-256 of each file
+        id: build
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          "$RUNNER_TEMP/venv/bin/python" -m build -q --no-isolation --outdir "$PKG_DIR/dist" "$PKG_DIR"
+          digests="$(cd "$PKG_DIR/dist" && sha256sum -- * | sort | tr -s ' ' | paste -sd ';')"
+          test "$(ls "$PKG_DIR/dist" | wc -l)" = 2
+          echo "digests=$digests" >> "$GITHUB_OUTPUT"
+          echo "$digests" | tr ';' '\n'
+
+  publish:
+    name: Publish to PyPI (after a maintainer approves)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: pypi
+      url: https://pypi.org/project/harbor-capsulate/${{ needs.verify.outputs.version }}/
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      EXPECT_DIGESTS: ${{ needs.verify.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rebuild with the same tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          printf '%s' "$BUILD_REQUIREMENTS" > "$RUNNER_TEMP/build-requirements.txt"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes --only-binary :all: -r "$RUNNER_TEMP/build-requirements.txt"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          "$RUNNER_TEMP/venv/bin/python" -m build -q --no-isolation --outdir "$PKG_DIR/dist" "$PKG_DIR"
+      - name: The files equal the ones the verify job tested
+        run: |
+          actual="$(cd "$PKG_DIR/dist" && sha256sum -- * | sort | tr -s ' ' | paste -sd ';')"
+          if [ "$actual" != "$EXPECT_DIGESTS" ]; then
+            echo "::error::rebuilt files differ from the tested ones: $actual"
+            exit 1
+          fi
+      - name: Publish to PyPI (trusted publishing, attestations; skips files already there)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: ${{ env.PKG_DIR }}/dist/
+          skip-existing: true
+      - name: PyPI serves exactly those files
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys, time, urllib.request
+          want = {line.split(" ")[1]: line.split(" ")[0] for line in os.environ["EXPECT_DIGESTS"].split(";")}
+          url = f"https://pypi.org/pypi/harbor-capsulate/{os.environ['VERSION']}/json"
+          for attempt in range(30):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as r:
+                      got = {f["filename"]: f["digests"]["sha256"] for f in json.load(r)["urls"]}
+                  if got == want:
+                      print("PyPI serves", ", ".join(sorted(got)))
+                      sys.exit(0)
+              except OSError as e:
+                  print("not yet:", e)
+              time.sleep(10)
+          sys.exit(f"::error::PyPI does not serve the tested files for {os.environ['VERSION']}")
+          EOF

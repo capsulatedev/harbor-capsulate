@@ -1,0 +1,49 @@
+# Checks every push and pull request on each Python that Harbor supports. No secret and no network to Capsulate: the
+# tests run the environment's lifecycle and a whole Harbor trial (the oracle agent, scored by Harbor's verifier) against
+# a local stand-in for the Capsulate API (tests/fake_api.py) that runs each command on the runner, and the runner's
+# Docker stands in for the capsule's.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -e '.[test]' build
+      - name: Lint and types
+        run: |
+          "$RUNNER_TEMP/venv/bin/ruff" check .
+          "$RUNNER_TEMP/venv/bin/ruff" format --check .
+          "$RUNNER_TEMP/venv/bin/mypy"
+      - name: Test (the Docker tests use the runner's Docker; the trial test binds Harbor's log folders at /logs)
+        run: |
+          sudo mkdir -m 1777 -p /logs
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q
+      - name: Build
+        run: '"$RUNNER_TEMP/venv/bin/python" -m build -q --outdir "$RUNNER_TEMP/dist" .'
