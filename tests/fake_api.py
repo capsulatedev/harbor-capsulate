@@ -35,6 +35,7 @@ class FakeApi:
         self.capsules: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, str, Any]] = []
         self.failures: list[tuple[str, str, int, Any]] = []
+        self.drops: list[tuple[str, str, int, Any]] = []
         self.snapshots: dict[str, dict[str, Any]] = {}
         self.limits: dict[str, Any] = {
             "teamId": "team-1",
@@ -52,6 +53,11 @@ class FakeApi:
     def fail_next(self, method: str, path_suffix: str, status: int, body: Any = None) -> None:
         """The next request whose method matches and whose path ends with ``path_suffix`` answers ``status``."""
         self.failures.append((method, path_suffix, status, body if body is not None else {"error": "injected"}))
+
+    def drop_next_answer(self, method: str, path_suffix: str, status: int = 502, body: Any = None) -> None:
+        """The next request whose method matches and whose path ends with ``path_suffix`` is done (an exec runs to its
+        end), but its answer is lost on the way back: the caller gets ``status``, as when a gateway drops a response."""
+        self.drops.append((method, path_suffix, status, body if body is not None else "Bad Gateway"))
 
     def expire(self, session_id: str) -> None:
         """End a capsule at its time limit, as the API does at minute 60 on Free: its calls answer 409."""
@@ -83,8 +89,13 @@ class FakeApi:
         try:
             status, payload = self._route(request.method, path, dict(request.url.params), body)
         except _Fail as f:
-            return httpx.Response(f.status, text=f.text)
-        return httpx.Response(status, json=payload)
+            status, payload = f.status, f.text
+        with self._lock:
+            for i, (m, suffix, dstatus, dbody) in enumerate(self.drops):
+                if m == request.method and path.endswith(suffix):
+                    del self.drops[i]
+                    return httpx.Response(dstatus, text=dbody) if isinstance(dbody, str) else httpx.Response(dstatus, json=dbody)
+        return httpx.Response(status, text=payload) if isinstance(payload, str) else httpx.Response(status, json=payload)
 
     def _route(self, method: str, path: str, query: dict[str, str], body: Any) -> tuple[int, Any]:
         parts = path.strip("/").split("/")

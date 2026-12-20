@@ -10,6 +10,11 @@ minute (most do) answers in that same call. A longer one is waited for in furthe
 timeout is enforced in the capsule (``timeout``, which kills the command's process group), and a command that outlives
 it, or that the caller cancels, is killed with its whole session. Nothing here needs Python in the capsule: only a
 POSIX shell and coreutils.
+
+A command never runs twice. A finished job leaves a tombstone (``<job>.end``, its exit code, removed after a day) when
+its folder goes, and a start whose job folder or tombstone already exists only reports on that job. So a start asked
+again after the network dropped an answer finds the job it started, running or finished, and never starts it again;
+when the job finished and its answer was lost, the call fails with ``AnswerLost`` (the exit code is kept) instead.
 """
 
 from __future__ import annotations
@@ -80,31 +85,36 @@ exec "$@"
 # The job script: argv `start <job> <wait> <cap> <keep> <timeout> <workdir> <mk> <user> <merge> <stdin> <command...>`,
 # `poll <job> <wait> <cap> <keep>` or `stop <job> <cap> <keep>`. The first stdout line is a header; the command's
 # stdout follows (its last <cap> bytes), its stderr goes to stderr. With <keep> 1, a stream longer than <cap> is not
-# printed: the job folder stays for the caller to read it through the files API and remove.
+# printed: the job folder stays for the caller to read it through the files API and remove. Otherwise the folder goes
+# once its answer is printed and leaves the tombstone <job>.end (the exit code), so a start asked again reports
+# "spent" instead of running the command a second time.
 _JOB = """m=$1 j=$2; shift 2
 h=%(h)s
 n0() { v=$(wc -c < "$1" 2>/dev/null); echo $((${v:-0} + 0)); }
 fin() {
   o=$(n0 "$j/out"); e=0; [ -f "$j/err" ] && e=$(n0 "$j/err")
   s=$(($(date +%%s) - $(cat "$j/t0" 2>/dev/null || date +%%s)))
-  if [ "$1" = done ]; then echo "$h:done:$(cat "$j/rc"):$o:$e:$s:$(id -u)"; else echo "$h:$1:$o:$e:$s:$(id -u)"; fi
+  r=; [ "$1" = done ] && r=$(cat "$j/rc")
+  if [ "$1" = done ]; then echo "$h:done:$r:$o:$e:$s:$(id -u)"; else echo "$h:$1:$o:$e:$s:$(id -u)"; fi
   k=0
   if [ "$o" -le "$2" ]; then cat "$j/out"; elif [ "$3" = 1 ]; then k=1; else tail -c "$2" "$j/out"; fi
   if [ -f "$j/err" ]; then
     if [ "$e" -le "$2" ]; then cat "$j/err" >&2; elif [ "$3" = 1 ]; then k=1; else tail -c "$2" "$j/err" >&2; fi
   fi
-  [ "$k" = 1 ] || rm -rf "$j"
+  [ "$k" = 1 ] || { echo "$r" > "$j.end"; rm -rf "$j"; }
 }
 alive() { [ -f "$j/pid" ] && kill -0 "$(cat "$j/pid")" 2>/dev/null; }
 wait_for() {
   n=$(($1 * 5))
   while [ ! -f "$j/rc" ] && [ "$n" -gt 0 ]; do
+    [ -d "$j" ] || break
     if [ -f "$j/pid" ] && ! alive; then sleep 0.2; break; fi
     sleep 0.2; n=$((n - 1))
   done
 }
 report() {
   if [ -f "$j/rc" ]; then fin done "$1" "$2"
+  elif [ ! -d "$j" ] && [ -f "$j.end" ]; then echo "$h:spent:$(cat "$j.end")"
   elif [ ! -d "$j" ]; then echo "$h:gone"
   elif [ -f "$j/pid" ] && ! alive; then fin lost "$1" "$2"
   else echo "$h:running"; fi
@@ -115,7 +125,8 @@ start)
   w=$1 c=$2 b=$3 t=$4 d=$5 mk=$6 u=$7 mg=$8 i=$9; shift 9
   find /tmp -maxdepth 1 -name "$h-*" -user "$(id -u)" -mmin +1440 -exec rm -rf {} + 2>/dev/null
   um=$(umask); umask 077
-  mkdir "$j" 2>/dev/null || { echo "$h:nodir"; exit 0; }
+  if [ -d "$j" ] || [ -f "$j.end" ]; then wait_for "$w"; report "$c" "$b"; exit 0; fi
+  mkdir "$j" 2>/dev/null || { [ -d "$j" ] || { echo "$h:nodir"; exit 0; }; wait_for "$w"; report "$c" "$b"; exit 0; }
   date +%%s > "$j/t0"
   case $i in
     1) base64 -d > "$j/in" ;;
@@ -146,15 +157,26 @@ stop)
     pkill -KILL -s "$p" 2>/dev/null || kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null
   fi
   sleep 0.3
-  if [ -d "$j" ]; then fin stopped "$1" "$2"; else echo "$h:gone"; fi ;;
+  if [ -d "$j" ]; then fin stopped "$1" "$2"; else report "$1" "$2"; fi ;;
 esac
 """ % {"h": _HEADER, "run": _RUN}
 
-_HEAD = re.compile(rf"^{_HEADER}:(?:(running|gone|nodir)|done:(-?\d+):(\d+):(\d+):(\d+):(\d+)|(lost|stopped):(\d+):(\d+):(\d+):(\d+))$")
+_HEAD = re.compile(
+    rf"^{_HEADER}:(?:(running|gone|nodir)|done:(-?\d+):(\d+):(\d+):(\d+):(\d+)|(lost|stopped):(\d+):(\d+):(\d+):(\d+)|spent:(-?\d*))$"
+)
 
 
 class CommandError(Exception):
     """The capsule could not run or follow a command (not the command's own failure, which is its exit code)."""
+
+
+class AnswerLost(CommandError):
+    """The command ran to its end in the capsule, but the network lost the answer that carried its output. It is not
+    run again: ``exit_code`` is its exit code (None when it ended without one)."""
+
+    def __init__(self, message: str, exit_code: int | None) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
 
 
 @dataclass
@@ -194,6 +216,8 @@ def _read_answer(res: Mapping[str, Any]) -> _Answer:
         return _Answer("other", out, err)
     if m.group(1):
         return _Answer(m.group(1), rest, err)
+    if m.group(12) is not None:
+        return _Answer("spent", rest, err, int(m.group(12)) if m.group(12) else None)
     if m.group(2) is not None:
         return _Answer("done", rest, err, int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6)))
     return _Answer(m.group(7), rest, err, None, int(m.group(8)), int(m.group(9)), int(m.group(10)), int(m.group(11)))
@@ -342,6 +366,12 @@ class Shell:
             if cancel is not None:
                 step = min(step, max(1, cancel_poll_sec))
             answer = self._call(["/bin/sh", "-c", _JOB, _HEADER, "poll", job, str(step), str(inline), keep], step)
+        if answer.state == "spent":
+            raise AnswerLost(
+                f"capsule {self.capsule.id}: the command ran (exit code {answer.code}), but the network lost its answer and "
+                "output; it was not run again",
+                answer.code,
+            )
         if answer.state in ("gone", "other", "nodir"):
             raise CommandError(self._lost_text(answer, job))
         if answer.uid is not None:
@@ -400,7 +430,9 @@ class Shell:
         except CapsulateError as e:
             if not transient(e):
                 raise
-            # The start may or may not have reached the capsule: ask before anything runs a second time.
+            # The start may or may not have reached the capsule: ask before anything runs a second time. A job that
+            # started answers running or done, one that finished meanwhile answers spent (its tombstone); only "gone"
+            # (never started) starts it, and a start that reaches a job already there reports on it instead.
             first = e
         for attempt in range(1, RETRY_ATTEMPTS + 1):
             self._sleep(min(2.0 * attempt, 10.0))

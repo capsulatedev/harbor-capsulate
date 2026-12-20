@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- A command never runs twice. When the network dropped the answer of a command that had already ended, the retry
+  started it again (the finished job's folder was gone, so the job looked never started). A finished job now leaves a
+  small tombstone in the capsule (its exit code, removed after a day), and a start that reaches a job already there
+  only reports on it. A command whose answer was lost fails with an error giving its exit code instead of running
+  again.
+
 ## 0.1.0
 
 First release, for Harbor 0.30.
